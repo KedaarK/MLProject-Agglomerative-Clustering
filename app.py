@@ -358,6 +358,42 @@ with TabCompare:
     if X_scaled is None:
         st.warning("No usable numeric features.")
     else:
+        # ---------------------------
+        # Helpers
+        # ---------------------------
+        def _safe_scores(labels, X):
+            try:
+                return cluster_and_scores(labels, X)
+            except Exception:
+                return {"silhouette": np.nan, "davies_bouldin": np.nan, "calinski_harabasz": np.nan}
+
+        def _valid_for_silhouette(labels):
+            labs = np.asarray(labels)
+            uniq = np.unique(labs)
+            if len(uniq) < 2:
+                return False
+            if (len(uniq) == 2) and (-1 in uniq):
+                return False
+            return True
+
+        def _get_objective_value(scores, metric_key):
+            v = scores.get(metric_key, np.nan)
+            return v
+
+        def _is_better(a, b, metric_key):
+            # a and b are floats; decide maximize/minimize depending on metric
+            if np.isnan(a): 
+                return False
+            if np.isnan(b): 
+                return True
+            if metric_key == "davies_bouldin":
+                return a < b   # lower better
+            # silhouette or calinski_harabasz
+            return a > b       # higher better
+
+        # ---------------------------
+        # Existing controls (unchanged)
+        # ---------------------------
         col1, col2, col3 = st.columns(3)
         with col1:
             k_k = st.number_input("KMeans: k", min_value=2, max_value=15, value=min(6, n_clusters))
@@ -366,94 +402,393 @@ with TabCompare:
         with col3:
             db_min = st.number_input("DBSCAN: min_samples", min_value=3, max_value=50, value=5, step=1)
 
-        # Optional Spectral (may be heavy)
         spectral_on = st.checkbox("Enable Spectral Clustering (may be slow on large n)", value=(X_scaled.shape[0] <= SPECTRAL_MAX_SAMPLES))
         gmm_on = st.checkbox("Enable Gaussian Mixture (soft clustering)", value=True)
 
-        results = []
+        # NEW: global best toggle + metric
+        colx1, colx2 = st.columns([1,1])
+        with colx1:
+            best_mode = st.checkbox("Give best answer for my dataset", value=False)
+        with colx2:
+            metric_choice_label = st.selectbox(
+                "Optimization metric",
+                ["silhouette (higher=better)", "davies_bouldin (lower=better)", "calinski_harabasz (higher=better)"],
+                index=0
+            )
+        metric_map = {
+            "silhouette (higher=better)": "silhouette",
+            "davies_bouldin (lower=better)": "davies_bouldin",
+            "calinski_harabasz (higher=better)": "calinski_harabasz",
+        }
+        metric_key = metric_map[metric_choice_label]
 
-        # Agglomerative baseline (same as current settings)
+        # Precompute PCA for plotting
+        proj2d = pca_project(X_scaled, 2)
+
+        results = []
+        labels_manual = {}   # algorithm -> labels for plotting (manual)
+        params_manual = {}   # algorithm -> manual params (for titles)
+
+        # ---------------------------
+        # Agglomerative (manual)
+        # ---------------------------
         try:
             lab_ag = run_agglomerative(X_scaled, n_clusters=n_clusters, linkage_method=linkage_method, metric=metric)
-            res_ag = cluster_and_scores(lab_ag, X_scaled)
-            results.append({"algorithm":"Agglomerative", **res_ag, "n_clusters": int(len(np.unique(lab_ag)))})
+            res_ag = _safe_scores(lab_ag, X_scaled)
+            results.append({"algorithm":"Agglomerative (manual)", **res_ag, "n_clusters": int(len(np.unique(lab_ag)))})
+            labels_manual["Agglomerative"] = lab_ag
+            params_manual["Agglomerative"] = {"linkage": linkage_method, "metric": metric, "k": n_clusters}
         except Exception as e:
             st.error(f"Agglomerative error: {e}")
 
-        # KMeans
+        # ---------------------------
+        # KMeans (manual)
+        # ---------------------------
+        lab_km_manual = None
         try:
-            km = KMeans(n_clusters=int(k_k), n_init="auto", random_state=42)
-            lab_km = km.fit_predict(X_scaled)
-            res_km = cluster_and_scores(lab_km, X_scaled)
-            results.append({"algorithm":"KMeans", **res_km, "n_clusters": int(len(np.unique(lab_km)))})
+            km_manual = KMeans(n_clusters=int(k_k), n_init="auto", random_state=42)
+            lab_km_manual = km_manual.fit_predict(X_scaled)
+            res_km_manual = _safe_scores(lab_km_manual, X_scaled)
+            results.append({"algorithm":"KMeans (manual)", **res_km_manual, "n_clusters": int(len(np.unique(lab_km_manual)))})
+            labels_manual["KMeans"] = lab_km_manual
+            params_manual["KMeans"] = {"k": int(k_k)}
         except Exception as e:
             st.error(f"KMeans error: {e}")
 
-        # DBSCAN
+        # ---------------------------
+        # DBSCAN (manual)
+        # ---------------------------
         try:
-            db = DBSCAN(eps=float(db_eps), min_samples=int(db_min))
-            lab_db = db.fit_predict(X_scaled)
-            # treat noise (-1) as its own cluster for n_clusters count
-            results.append({
-                "algorithm":"DBSCAN",
-                **cluster_and_scores(lab_db, X_scaled),
-                "n_clusters": int(len(np.unique(lab_db)))
-            })
+            db_manual = DBSCAN(eps=float(db_eps), min_samples=int(db_min))
+            lab_db_manual = db_manual.fit_predict(X_scaled)
+            res_db_manual = _safe_scores(lab_db_manual, X_scaled)
+            results.append({"algorithm":"DBSCAN (manual)", **res_db_manual, "n_clusters": int(len(np.unique(lab_db_manual)))})
+            labels_manual["DBSCAN"] = lab_db_manual
+            params_manual["DBSCAN"] = {"eps": float(db_eps), "min_samples": int(db_min)}
         except Exception as e:
             st.error(f"DBSCAN error: {e}")
 
-        # Spectral
+        # ---------------------------
+        # Spectral (manual) — only if enabled
+        # ---------------------------
         if spectral_on:
             try:
                 if X_scaled.shape[0] > SPECTRAL_MAX_SAMPLES:
                     st.info(f"Sampling to {SPECTRAL_MAX_SAMPLES} rows for Spectral to keep it responsive.")
-                    idx = np.random.RandomState(42).choice(X_scaled.shape[0], SPECTRAL_MAX_SAMPLES, replace=False)
+                    rng = np.random.RandomState(42)
+                    idx = rng.choice(X_scaled.shape[0], SPECTRAL_MAX_SAMPLES, replace=False)
                     X_spec = X_scaled[idx]
+                    proj2d_spec_manual = proj2d[idx]
                 else:
                     X_spec = X_scaled
-                sp = SpectralClustering(n_clusters=int(k_k), assign_labels="kmeans", random_state=42, affinity="nearest_neighbors")
-                lab_sp = sp.fit_predict(X_spec)
-                res_sp = cluster_and_scores(lab_sp, X_spec)
-                results.append({"algorithm":"Spectral", **res_sp, "n_clusters": int(len(np.unique(lab_sp)))})
+                    proj2d_spec_manual = proj2d
+
+                sp_manual = SpectralClustering(n_clusters=int(k_k), assign_labels="kmeans", random_state=42, affinity="nearest_neighbors")
+                lab_sp_manual = sp_manual.fit_predict(X_spec)
+                res_sp_manual = _safe_scores(lab_sp_manual, X_spec)
+                results.append({"algorithm":"Spectral (manual)", **res_sp_manual, "n_clusters": int(len(np.unique(lab_sp_manual)))})
+                labels_manual["Spectral"] = (lab_sp_manual, proj2d_spec_manual)  # sampled labels + projected coords
+                params_manual["Spectral"] = {"k": int(k_k), "affinity": "nearest_neighbors"}
             except Exception as e:
                 st.error(f"Spectral error: {e}")
 
-        # Gaussian Mixture
+        # ---------------------------
+        # GMM (manual) — only if enabled
+        # ---------------------------
         if gmm_on:
             try:
-                gm = GaussianMixture(n_components=int(k_k), random_state=42)
-                lab_gm = gm.fit_predict(X_scaled)
-                results.append({"algorithm":"GaussianMixture", **cluster_and_scores(lab_gm, X_scaled), "n_clusters": int(len(np.unique(lab_gm)))})
+                gm_manual = GaussianMixture(n_components=int(k_k), random_state=42)
+                lab_gm_manual = gm_manual.fit_predict(X_scaled)
+                res_gm_manual = _safe_scores(lab_gm_manual, X_scaled)
+                results.append({"algorithm":"GaussianMixture (manual)", **res_gm_manual, "n_clusters": int(len(np.unique(lab_gm_manual)))})
+                labels_manual["GaussianMixture"] = lab_gm_manual
+                params_manual["GaussianMixture"] = {"k": int(k_k)}
             except Exception as e:
                 st.error(f"GaussianMixture error: {e}")
 
+        # ---------------------------
+        # Auto-tuned variants (comparison only; plots stay manual unless best_mode)
+        # ---------------------------
+        # Agglomerative (auto k around current)
+        try:
+            k_ag_candidates = list(range(2, min(15, max(3, int(n_clusters)+4))+1))
+            best_ag = {"val": np.nan, "k": None, "scores": None}
+            for kk in k_ag_candidates:
+                lab = run_agglomerative(X_scaled, n_clusters=int(kk), linkage_method=linkage_method, metric=metric)
+                sc = _safe_scores(lab, X_scaled)
+                # if silhouette selected but invalid, skip
+                if metric_key == "silhouette" and not _valid_for_silhouette(lab):
+                    continue
+                val = _get_objective_value(sc, metric_key)
+                if _is_better(val, best_ag["val"], metric_key):
+                    best_ag = {"val": val, "k": kk, "scores": sc, "labels": lab}
+            if best_ag["k"] is not None:
+                results.append({"algorithm":"Agglomerative (auto)", **best_ag["scores"], "n_clusters": int(len(np.unique(best_ag["labels"]))), "note": f"k={best_ag['k']}"})
+        except Exception:
+            pass
+
+        # KMeans (auto k)
+        try:
+            k_candidates = list(range(2, min(15, max(3, int(k_k)+4))+1))
+            best = {"val": np.nan, "k": None, "scores": None, "labels": None}
+            for kk in k_candidates:
+                km = KMeans(n_clusters=int(kk), n_init="auto", random_state=42)
+                lab = km.fit_predict(X_scaled)
+                sc = _safe_scores(lab, X_scaled)
+                if metric_key == "silhouette" and np.isnan(sc.get("silhouette", np.nan)):
+                    continue
+                val = _get_objective_value(sc, metric_key)
+                if _is_better(val, best["val"], metric_key):
+                    best = {"val": val, "k": kk, "scores": sc, "labels": lab}
+            if best["k"] is not None:
+                results.append({"algorithm":"KMeans (auto)", **best["scores"], "n_clusters": int(len(np.unique(best["labels"]))), "note": f"k={best['k']}"})
+        except Exception:
+            pass
+
+        # DBSCAN (auto around manual)
+        try:
+            eps_list = [max(0.01, float(db_eps)*f) for f in (0.5, 0.75, 1.0, 1.25, 1.5)]
+            ms_base = int(db_min)
+            ms_list = sorted(set([max(3, ms_base-2), ms_base, min(50, ms_base+2)]))
+            best = {"val": np.nan, "params": None, "scores": None, "labels": None}
+            for e_ in eps_list:
+                for m_ in ms_list:
+                    db = DBSCAN(eps=float(e_), min_samples=int(m_))
+                    lab = db.fit_predict(X_scaled)
+                    sc = _safe_scores(lab, X_scaled)
+                    if metric_key == "silhouette" and not _valid_for_silhouette(lab):
+                        continue
+                    val = _get_objective_value(sc, metric_key)
+                    if _is_better(val, best["val"], metric_key):
+                        best = {"val": val, "params": (e_, m_), "scores": sc, "labels": lab}
+            if best["params"] is not None:
+                e_, m_ = best["params"]
+                results.append({"algorithm":"DBSCAN (auto)", **best["scores"], "n_clusters": int(len(np.unique(best["labels"]))), "note": f"eps={e_:.3g}, min_samples={int(m_)}"})
+        except Exception:
+            pass
+
+        # Spectral (auto k) — only if enabled
+        if spectral_on:
+            try:
+                if X_scaled.shape[0] > SPECTRAL_MAX_SAMPLES:
+                    rng = np.random.RandomState(42)
+                    idx = rng.choice(X_scaled.shape[0], SPECTRAL_MAX_SAMPLES, replace=False)
+                    X_spec_auto = X_scaled[idx]
+                else:
+                    X_spec_auto = X_scaled
+                k_candidates = list(range(2, min(15, max(3, int(k_k)+4))+1))
+                best = {"val": np.nan, "k": None, "scores": None, "labels": None}
+                for kk in k_candidates:
+                    sp = SpectralClustering(n_clusters=int(kk), assign_labels="kmeans", random_state=42, affinity="nearest_neighbors")
+                    lab = sp.fit_predict(X_spec_auto)
+                    sc = _safe_scores(lab, X_spec_auto)
+                    if metric_key == "silhouette" and np.isnan(sc.get("silhouette", np.nan)):
+                        continue
+                    val = _get_objective_value(sc, metric_key)
+                    if _is_better(val, best["val"], metric_key):
+                        best = {"val": val, "k": kk, "scores": sc, "labels": lab}
+                if best["k"] is not None:
+                    results.append({"algorithm":"Spectral (auto)", **best["scores"], "n_clusters": int(len(np.unique(best["labels"]))), "note": f"k={best['k']}"})
+            except Exception:
+                pass
+
+        # GMM (auto k) — only if enabled
+        if gmm_on:
+            try:
+                k_candidates = list(range(2, min(15, max(3, int(k_k)+4))+1))
+                best = {"val": np.nan, "k": None, "scores": None, "labels": None}
+                for kk in k_candidates:
+                    gm = GaussianMixture(n_components=int(kk), random_state=42)
+                    lab = gm.fit_predict(X_scaled)
+                    sc = _safe_scores(lab, X_scaled)
+                    if metric_key == "silhouette" and np.isnan(sc.get("silhouette", np.nan)):
+                        continue
+                    val = _get_objective_value(sc, metric_key)
+                    if _is_better(val, best["val"], metric_key):
+                        best = {"val": val, "k": kk, "scores": sc, "labels": lab}
+                if best["k"] is not None:
+                    results.append({"algorithm":"GaussianMixture (auto)", **best["scores"], "n_clusters": int(len(np.unique(best["labels"]))), "note": f"k={best['k']}"})
+            except Exception:
+                pass
+
+        # ---------------------------
+        # Results table + comparison chart
+        # ---------------------------
+        best_summary = None
         if results:
             dfres = pd.DataFrame(results)
             st.dataframe(dfres.set_index("algorithm"), use_container_width=True)
 
-            # Winner rationale
-            if dfres["silhouette"].notna().any():
-                winner = dfres.sort_values("silhouette", ascending=False).iloc[0]
-                st.success(f"Top by silhouette: {winner['algorithm']} (silhouette={winner['silhouette']:.3f})")
+            # Comparison chart
+            try:
+                melt = dfres.melt(id_vars=["algorithm"], value_vars=["silhouette","davies_bouldin","calinski_harabasz"], var_name="metric", value_name="value")
+                fig_bar = px.bar(melt, x="algorithm", y="value", color="metric", barmode="group", title="Algorithm Comparison (Internal Metrics)")
+                st.plotly_chart(fig_bar, use_container_width=True)
+            except Exception as e:
+                st.info(f"Comparison graph unavailable: {e}")
 
-        # Side-by-side 2D projection (for Agglomerative & KMeans)
+            # Winner by selected metric across ALL rows (manual + auto)
+            vals = []
+            for i, r in dfres.iterrows():
+                v = r.get(metric_key, np.nan)
+                vals.append(v)
+            if any([not np.isnan(v) for v in vals]):
+                # choose best by selected metric
+                if metric_key == "davies_bouldin":
+                    idx = dfres[metric_key].astype(float).idxmin()
+                else:
+                    idx = dfres[metric_key].astype(float).idxmax()
+                winner = dfres.loc[idx]
+                best_summary = winner
+
+        # ---------------------------
+        # PCA views
+        # - If best_mode: show a dedicated "Best Answer" section and plot best model.
+        # - Regardless, show MANUAL plots below (Spectral/GMM still controlled by checkboxes).
+        # ---------------------------
+                # ---------------------------
+        # Best Answer rendering (FIXED)
+        # ---------------------------
+        if best_mode and best_summary is not None:
+            st.markdown("**Best Answer (by selected optimization metric)**")
+
+            # Pull safe fields from the row (don't rely on .name)
+            algo_name = str(best_summary.get("algorithm", "")).strip()
+            v = float(best_summary.get(metric_key, np.nan))
+            ncl = int(best_summary.get("n_clusters", np.nan)) if not np.isnan(best_summary.get("n_clusters", np.nan)) else None
+            note_val = best_summary.get("note", None)
+            note = str(note_val).strip() if (note_val is not None and not (isinstance(note_val, float) and np.isnan(note_val))) else ""
+
+            # Header summary
+            summary_bits = [f"{algo_name} selected", f"{metric_key}={v:.3f}"]
+            if ncl is not None:
+                summary_bits.append(f"clusters={ncl}")
+            if note:
+                summary_bits.append(note)
+            st.success(" | ".join(summary_bits))
+
+            # Helpers to parse k / eps,min_samples from "note" like "k=5" or "eps=0.3, min_samples=7"
+            def _parse_k_from_note(note_str: str, default_k: int) -> int:
+                try:
+                    if "k=" in note_str:
+                        return int(note_str.split("k=")[-1].split(",")[0].strip())
+                except Exception:
+                    pass
+                return int(default_k)
+
+            def _parse_dbscan_from_note(note_str: str, default_eps: float, default_min: int) -> Tuple[float, int]:
+                try:
+                    s = note_str.replace(" ", "")
+                    parts = s.split(",")
+                    eps_val = default_eps
+                    min_val = default_min
+                    for p in parts:
+                        if p.startswith("eps="):
+                            eps_val = float(p.split("=")[-1])
+                        elif p.startswith("min_samples="):
+                            min_val = int(p.split("=")[-1])
+                    return float(eps_val), int(min_val)
+                except Exception:
+                    return float(default_eps), int(default_min)
+
+            # Re-run the winning model for plotting (on full or sampled data as appropriate)
+            best_plot_labels = None
+            best_plot_coords = proj2d
+
+            try:
+                if algo_name.startswith("Agglomerative"):
+                    # manual fallback k if no auto note
+                    k_val = _parse_k_from_note(note, params_manual.get("Agglomerative", {}).get("k", n_clusters))
+                    best_plot_labels = run_agglomerative(
+                        X_scaled, n_clusters=int(k_val),
+                        linkage_method=linkage_method, metric=metric
+                    )
+
+                elif algo_name.startswith("KMeans"):
+                    k_val = _parse_k_from_note(note, params_manual.get("KMeans", {}).get("k", k_k))
+                    best_plot_labels = KMeans(n_clusters=int(k_val), n_init="auto", random_state=42).fit_predict(X_scaled)
+
+                elif algo_name.startswith("DBSCAN"):
+                    eps_def = params_manual.get("DBSCAN", {}).get("eps", db_eps)
+                    min_def = params_manual.get("DBSCAN", {}).get("min_samples", db_min)
+                    eps_val, min_val = _parse_dbscan_from_note(note, eps_def, min_def)
+                    best_plot_labels = DBSCAN(eps=float(eps_val), min_samples=int(min_val)).fit_predict(X_scaled)
+
+                elif algo_name.startswith("Spectral"):
+                    # Respect sampling guard
+                    if X_scaled.shape[0] > SPECTRAL_MAX_SAMPLES:
+                        rng = np.random.RandomState(42)
+                        idx = rng.choice(X_scaled.shape[0], SPECTRAL_MAX_SAMPLES, replace=False)
+                        X_spec = X_scaled[idx]
+                        best_plot_coords = proj2d[idx]
+                    else:
+                        X_spec = X_scaled
+                        best_plot_coords = proj2d
+
+                    k_val = _parse_k_from_note(note, params_manual.get("Spectral", {}).get("k", k_k))
+                    best_plot_labels = SpectralClustering(
+                        n_clusters=int(k_val), assign_labels="kmeans",
+                        random_state=42, affinity="nearest_neighbors"
+                    ).fit_predict(X_spec)
+
+                elif algo_name.startswith("GaussianMixture"):
+                    k_val = _parse_k_from_note(note, params_manual.get("GaussianMixture", {}).get("k", k_k))
+                    best_plot_labels = GaussianMixture(n_components=int(k_val), random_state=42).fit_predict(X_scaled)
+
+            except Exception as e:
+                st.info(f"Could not re-run best model for plotting: {e}")
+
+            if best_plot_labels is not None:
+                fig_best = px.scatter(
+                    x=best_plot_coords[:,0], y=best_plot_coords[:,1],
+                    color=np.asarray(best_plot_labels).astype(str),
+                    labels={"x":"PC1","y":"PC2","color":"cluster"},
+                    title=f"Best Model View — {algo_name}"
+                )
+                st.plotly_chart(fig_best, use_container_width=True)
+
+        # Manual plots (always)
         st.markdown("**2D PCA views**")
-        cols = st.columns(2)
-        try:
-            lab_km = KMeans(n_clusters=int(k_k), n_init="auto", random_state=42).fit_predict(X_scaled)
-        except Exception:
-            lab_km = None
-
-        proj2d = pca_project(X_scaled, 2)
-        with cols[0]:
-            fig1 = px.scatter(x=proj2d[:,0], y=proj2d[:,1], color=lab_ag.astype(str), labels={"x":"PC1","y":"PC2","color":"cluster"}, title="Agglomerative")
-            st.plotly_chart(fig1, use_container_width=True)
-        with cols[1]:
-            if lab_km is not None:
-                fig2 = px.scatter(x=proj2d[:,0], y=proj2d[:,1], color=(lab_km.astype(str)), labels={"x":"PC1","y":"PC2","color":"cluster"}, title="KMeans")
+        row1 = st.columns(2)
+        with row1[0]:
+            if "Agglomerative" in labels_manual:
+                fig1 = px.scatter(x=proj2d[:,0], y=proj2d[:,1],
+                                  color=labels_manual["Agglomerative"].astype(str),
+                                  labels={"x":"PC1","y":"PC2","color":"cluster"},
+                                  title="Agglomerative")
+                st.plotly_chart(fig1, use_container_width=True)
+        with row1[1]:
+            if "KMeans" in labels_manual:
+                fig2 = px.scatter(x=proj2d[:,0], y=proj2d[:,1],
+                                  color=labels_manual["KMeans"].astype(str),
+                                  labels={"x":"PC1","y":"PC2","color":"cluster"},
+                                  title=f"KMeans (k={params_manual['KMeans']['k']})")
                 st.plotly_chart(fig2, use_container_width=True)
-            else:
-                st.info("KMeans plot unavailable due to an earlier error.")
+
+        row2 = st.columns(3)
+        with row2[0]:
+            if "DBSCAN" in labels_manual:
+                pm = params_manual["DBSCAN"]
+                fig_db = px.scatter(x=proj2d[:,0], y=proj2d[:,1],
+                                    color=labels_manual["DBSCAN"].astype(str),
+                                    labels={"x":"PC1","y":"PC2","color":"cluster"},
+                                    title=f"DBSCAN (eps={pm['eps']:.2g}, min={pm['min_samples']})")
+                st.plotly_chart(fig_db, use_container_width=True)
+        with row2[1]:
+            if spectral_on and ("Spectral" in labels_manual):
+                lab_sp, proj2d_spec = labels_manual["Spectral"]
+                fig_sp = px.scatter(x=proj2d_spec[:,0], y=proj2d_spec[:,1],
+                                    color=lab_sp.astype(str),
+                                    labels={"x":"PC1","y":"PC2","color":"cluster"},
+                                    title=f"Spectral (k={params_manual['Spectral']['k']})")
+                st.plotly_chart(fig_sp, use_container_width=True)
+        with row2[2]:
+            if gmm_on and ("GaussianMixture" in labels_manual):
+                fig_gm = px.scatter(x=proj2d[:,0], y=proj2d[:,1],
+                                    color=labels_manual["GaussianMixture"].astype(str),
+                                    labels={"x":"PC1","y":"PC2","color":"cluster"},
+                                    title=f"GMM (k={params_manual['GaussianMixture']['k']})")
+                st.plotly_chart(fig_gm, use_container_width=True)
 
 with TabData:
     st.subheader("Dataset Preview")
